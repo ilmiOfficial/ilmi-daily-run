@@ -1,9 +1,10 @@
 name: ilmi deploy on merge
 
-# Cloudflare Pages is Direct Upload, so a merge to ilmi main deploys nothing by itself. Every 15 minutes this compares ilmi main with
-# the last commit deployed from here (branch "deployed" of this repository) and, when main moved, builds and uploads the frontend with
-# scripts/deploy-frontend-locally.sh, which also proves the live page is that build. A data commit of the daily run (author ilmi-bot)
-# is recorded and not built again: the daily run deployed it. Render deploys the API by itself and is not touched here.
+# Cloudflare Pages is Direct Upload, so a merge to ilmi main deploys nothing by itself. Every 15 minutes this compares the main of ilmi,
+# ilmi-data and ilmi-web (the last two once they exist, #1133) with the commits last deployed from here (sha.txt on the branch
+# "deployed" of this repository, one line per repository) and, when one moved, builds and uploads the frontend with
+# scripts/deploy-frontend-locally.sh, which also proves the live page is that build. When only commits of the daily run (author ilmi-bot)
+# are new they are recorded and not built again: the daily run deployed them. Render deploys the API by itself and is not touched here.
 
 on:
   schedule:
@@ -35,20 +36,30 @@ jobs:
       - name: Has ilmi main moved?
         id: check
         env:
-          KEY: ${{ secrets.ILMI_DEPLOY_KEY }}
+          KEY_hub: ${{ secrets.ILMI_DEPLOY_KEY }}
+          KEY_data: ${{ secrets.ILMI_DEPLOY_KEY_DATA }}
+          KEY_web: ${{ secrets.ILMI_DEPLOY_KEY_WEB }}
         run: |
           set -u
           if [ -n "$(gh run list -R "$GITHUB_REPOSITORY" --workflow daily.yml --status in_progress --json databaseId --jq '.[].databaseId')" ]; then
             echo "the daily run is going and deploys at its end; skipping"; echo "go=false" >> "$GITHUB_OUTPUT"; exit 0
           fi
-          umask 077; printf '%s\n' "$KEY" > "$RUNNER_TEMP/k"
-          export GIT_SSH_COMMAND="ssh -i $RUNNER_TEMP/k -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new"
-          want=$(git ls-remote git@github.com:ilmiOfficial/ilmi.git refs/heads/main | cut -f1)
-          rm -f "$RUNNER_TEMP/k"
-          have=$(gh api "repos/$GITHUB_REPOSITORY/contents/sha.txt?ref=deployed" --jq .content 2>/dev/null | base64 -d 2>/dev/null | tr -d '\n' || true)
-          echo "ilmi main ${want:0:12}, last deployed ${have:0:12}"
-          echo "want=$want" >> "$GITHUB_OUTPUT"
-          if [ -z "$want" ]; then echo "main unreadable"; exit 1; fi
+          umask 077; want=""
+          for n in hub data web; do
+            v="KEY_$n"; [ -n "${!v:-}" ] || continue
+            r=ilmi-$n; [ "$n" = hub ] && r=ilmi
+            printf '%s\n' "${!v}" > "$RUNNER_TEMP/k"
+            sha=$(GIT_SSH_COMMAND="ssh -i $RUNNER_TEMP/k -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new" git ls-remote "git@github.com:ilmiOfficial/$r.git" refs/heads/main | cut -f1)
+            rm -f "$RUNNER_TEMP/k"
+            if [ -z "$sha" ]; then echo "main of $r unreadable"; exit 1; fi
+            want="$want$r $sha"$'\n'
+          done
+          want=${want%$'\n'}
+          have=$(gh api "repos/$GITHUB_REPOSITORY/contents/sha.txt?ref=deployed" --jq .content 2>/dev/null | base64 -d 2>/dev/null || true)
+          case "$have" in *" "*) ;; ?*) have="ilmi $have" ;; esac      # the file held one bare commit of ilmi until #1139
+          echo "main now:"; echo "$want"; echo "last deployed:"; echo "$have"
+          printf '%s\n' "$want" > "$RUNNER_TEMP/want.txt"; printf '%s\n' "$have" > "$RUNNER_TEMP/have.txt"
+          echo "hub=$(sed -n 's/^ilmi //p' "$RUNNER_TEMP/want.txt")" >> "$GITHUB_OUTPUT"
           if [ "$want" = "$have" ] && [ "$FORCE" != true ]; then echo "go=false" >> "$GITHUB_OUTPUT"; else echo "go=true" >> "$GITHUB_OUTPUT"; fi
 
       - name: Check out ilmi main
@@ -56,19 +67,44 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4, the tag as of 2026-11-07
         with:
           repository: ilmiOfficial/ilmi
-          ref: ${{ steps.check.outputs.want }}
+          ref: ${{ steps.check.outputs.hub }}
           ssh-key: ${{ secrets.ILMI_DEPLOY_KEY }}
           fetch-depth: 1
           path: ilmi
 
-      - name: Data commit of the daily run?
+      - name: Check out the repositories inside ilmi
+        if: steps.check.outputs.go == 'true'
+        working-directory: ilmi
+        env:
+          KEY_data: ${{ secrets.ILMI_DEPLOY_KEY_DATA }}
+          KEY_core: ${{ secrets.ILMI_DEPLOY_KEY_CORE }}      # the build drops the rows of a site only source with it
+          KEY_web: ${{ secrets.ILMI_DEPLOY_KEY_WEB }}
+        run: |
+          umask 077
+          for n in data core web; do
+            v="KEY_$n"; [ -n "${!v:-}" ] || { echo "ilmi-$n: no key, not checked out"; continue; }
+            k="$RUNNER_TEMP/key-$n"; printf '%s\n' "${!v}" > "$k"
+            how="ssh -i $k -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new"
+            depth=""; [ "$n" = data ] && depth="--depth 1"
+            GIT_SSH_COMMAND="$how" git clone -q $depth "git@github.com:ilmiOfficial/ilmi-$n.git" "ilmi-$n" || { echo "could not check out ilmi-$n"; exit 1; }
+            git -C "ilmi-$n" config core.sshCommand "$how"
+            echo "ilmi-$n at $(git -C "ilmi-$n" rev-parse --short=12 HEAD)"
+          done
+
+      - name: Only commits of the daily run?
         if: steps.check.outputs.go == 'true'
         id: bot
         working-directory: ilmi
         run: |
-          if [ "$(git log -1 --format=%an)" = ilmi-bot ] && [ "$FORCE" != true ]; then
-            echo "author ilmi-bot: the daily run deployed this commit"; echo "skip=true" >> "$GITHUB_OUTPUT"
-          else echo "skip=false" >> "$GITHUB_OUTPUT"; fi
+          skip=true
+          while read -r r sha; do
+            grep -qxF "$r $sha" "$RUNNER_TEMP/have.txt" && continue      # this one did not move
+            d=$r; [ "$r" = ilmi ] && d=.
+            [ "$(git -C "$d" log -1 --format=%an)" = ilmi-bot ] || { echo "$r: moved by a person"; skip=false; }
+          done < "$RUNNER_TEMP/want.txt"
+          [ "$FORCE" = true ] && skip=false
+          [ "$skip" = true ] && echo "author ilmi-bot: the daily run deployed what is new"
+          echo "skip=$skip" >> "$GITHUB_OUTPUT"
 
       - name: Set up uv (Python 3.12)
         if: steps.check.outputs.go == 'true' && steps.bot.outputs.skip != 'true'
@@ -124,8 +160,8 @@ jobs:
           d=$(mktemp -d); cd "$d"
           git init -q -b deployed
           git config user.name "ilmi-bot"; git config user.email "actions@github.com"
-          echo "${{ steps.check.outputs.want }}" > sha.txt
-          git add sha.txt; git commit -qm "deployed ${{ steps.check.outputs.want }}"
+          cp "$RUNNER_TEMP/want.txt" sha.txt
+          git add sha.txt; git commit -qm "deployed ${{ steps.check.outputs.hub }}"
           git push -q -f "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" deployed
 
       - name: Tell the owner when the deploy failed

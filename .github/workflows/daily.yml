@@ -72,6 +72,29 @@ jobs:
           fetch-depth: 0
           path: ilmi
 
+      # ilmi is being cut into several repositories, each cloned inside it (#1133). Each has its own deploy key, because GitHub takes a key
+      # for one repository only. One whose key is not set is not checked out, and the run uses what ilmi itself still holds.
+      - name: Check out the repositories inside ilmi
+        env:
+          KEY_data: ${{ secrets.ILMI_DEPLOY_KEY_DATA }}
+          KEY_core: ${{ secrets.ILMI_DEPLOY_KEY_CORE }}
+          KEY_parsers: ${{ secrets.ILMI_DEPLOY_KEY_PARSERS }}
+          KEY_api: ${{ secrets.ILMI_DEPLOY_KEY_API }}
+          KEY_collector: ${{ secrets.ILMI_DEPLOY_KEY_COLLECTOR }}
+          KEY_web: ${{ secrets.ILMI_DEPLOY_KEY_WEB }}
+          KEY_founder: ${{ secrets.ILMI_DEPLOY_KEY_FOUNDER }}
+        run: |
+          umask 077
+          for n in data core parsers api collector web founder; do
+            v="KEY_$n"; [ -n "${!v:-}" ] || { echo "ilmi-$n: no key, not checked out"; continue; }
+            k="$RUNNER_TEMP/key-$n"; printf '%s\n' "${!v}" > "$k"
+            how="ssh -i $k -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new"
+            depth=""; [ "$n" = data ] && depth="--depth 1"
+            GIT_SSH_COMMAND="$how" git clone -q $depth "git@github.com:ilmiOfficial/ilmi-$n.git" "ilmi-$n" || { echo "could not check out ilmi-$n"; exit 1; }
+            git -C "ilmi-$n" config core.sshCommand "$how"
+            echo "ilmi-$n at $(git -C "ilmi-$n" rev-parse --short=12 HEAD)"
+          done
+
       - name: Set up uv (Python 3.12)
         uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5, the tag as of 2026-11-07
         with:
@@ -84,24 +107,54 @@ jobs:
         with:
           node-version: "22"
 
-      - name: Is the live site already current?
+      # Skips too when the last run died at the CODE gate on this same main commit (#1057): the tests run before the scrape now, a red
+      # one fails in minutes, and repeating it every tick proves nothing until main moves. scripts/gate-hold.sh reads held.txt on the
+      # private branch daily-run-logs and sends one Telegram line per held commit; force ignores the hold.
+      - name: Is the live site already current, or the run held?
         id: live
+        env:
+          TG_OPS_BOT_TOKEN: ${{ secrets.TG_OPS_BOT_TOKEN }}
+          TG_OPS_CHAT_ID: ${{ secrets.TG_OPS_CHAT_ID }}
         run: |
           set +e
           bash scripts/live-is-current.sh
           rc=$?
-          if [ "$MODE" = full ] && [ "$FORCE" != true ] && [ "$rc" = 0 ]; then
-            echo "skip=true" >> "$GITHUB_OUTPUT"
-            echo "Nothing to do: the live site already serves today's data."
-          else
-            echo "skip=false" >> "$GITHUB_OUTPUT"
+          skip=false
+          if [ "$MODE" = full ] && [ "$FORCE" != true ]; then
+            if [ "$rc" = 0 ]; then
+              skip=true
+              echo "Nothing to do: the live site already serves today's data."
+            else
+              held="$RUNNER_TEMP/held"; rm -rf "$held"; mkdir -p "$held"
+              if git fetch -q origin daily-run-logs 2>/dev/null; then git archive FETCH_HEAD held.txt 2>/dev/null | tar -x -C "$held"; fi
+              head=$(bash scripts/gate-hold.sh id 2>/dev/null) || head=$(git rev-parse HEAD)
+              if bash scripts/gate-hold.sh check "$held" "$head"; then
+                skip=true
+                bash scripts/gate-hold.sh notice "$held" "$head"
+                echo "Held: the last run stopped at the code gate on this same main commit."
+                # the one notice per commit is remembered in the same file
+                if [ -s "$held/held.txt" ]; then
+                  work="$RUNNER_TEMP/heldpush"; rm -rf "$work"; mkdir -p "$work"
+                  git archive FETCH_HEAD | tar -x -C "$work"
+                  cp "$held/held.txt" "$work/held.txt"
+                  git -C "$work" init -q -b daily-run-logs
+                  git -C "$work" config user.name "ilmi-bot"
+                  git -C "$work" config user.email "actions@github.com"
+                  git -C "$work" config core.sshCommand "$(git config core.sshCommand)"
+                  git -C "$work" add -A
+                  git -C "$work" commit -qm "code gate hold noticed"
+                  git -C "$work" push -q -f git@github.com:ilmiOfficial/ilmi.git daily-run-logs || true
+                fi
+              fi
+            fi
           fi
+          echo "skip=$skip" >> "$GITHUB_OUTPUT"
 
       - name: Git identity (the one the old scrape workflow used)
         if: steps.live.outputs.skip != 'true'
         run: |
-          git config user.name "ilmi-bot"
-          git config user.email "actions@github.com"
+          git config --global user.name "ilmi-bot"      # in every repository of the workspace
+          git config --global user.email "actions@github.com"
 
       # Some scripts read the file .env and not the environment (atlas-deploy-locally.sh). The file lives on this runner's disk
       # only, is git-ignored, and goes with the machine when the job ends.
@@ -125,13 +178,18 @@ jobs:
           VAPID_SUBJECT: ${{ secrets.VAPID_SUBJECT }}
           BACKUP_AGE_RECIPIENT: ${{ secrets.BACKUP_AGE_RECIPIENT }}
           STARTUPJOBS_CZ_FEED_URL: ${{ secrets.STARTUPJOBS_CZ_FEED_URL }}
+          AIDES_TERRITOIRES_API_TOKEN: ${{ secrets.AIDES_TERRITOIRES_API_TOKEN }}
+          BIZINFO_API_KEY: ${{ secrets.BIZINFO_API_KEY }}
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+          RENDER_API_KEY: ${{ secrets.RENDER_API_KEY }}
         run: |
           umask 077
           : > .env
           for n in DATABASE_URL GEMINI_API_KEY ADZUNA_APP_ID ADZUNA_APP_KEY USAJOBS_API_KEY USAJOBS_EMAIL REED_API_KEY \
                    CLOUDFLARE_API_TOKEN CLOUDFLARE_API_TOKEN_ATLAS CLOUDFLARE_ACCOUNT_ID TG_OPS_BOT_TOKEN TG_OPS_CHAT_ID \
                    TG_ALERTS_BOT_TOKEN VAPID_PUBLIC_KEY VAPID_PRIVATE_KEY VAPID_SUBJECT BACKUP_AGE_RECIPIENT STARTUPJOBS_CZ_FEED_URL \
-                   VITE_POSTHOG_KEY VITE_POSTHOG_HOST VITE_POSTHOG_APP_URL VITE_POSTHOG_DASHBOARD_ID; do
+                   VITE_POSTHOG_KEY VITE_POSTHOG_HOST VITE_POSTHOG_APP_URL VITE_POSTHOG_DASHBOARD_ID \
+                   AIDES_TERRITOIRES_API_TOKEN BIZINFO_API_KEY KAGGLE_API_TOKEN RENDER_API_KEY; do
             v="${!n:-}"
             if [ -n "$v" ]; then printf '%s=%s\n' "$n" "$v" >> .env; else echo "not set: $n"; fi
           done
@@ -173,6 +231,7 @@ jobs:
             git log -1 --format='ilmi main is at %h, committed %cs'
             git config core.sshCommand > /dev/null && echo "deploy key: configured for git"
             git ls-remote --heads origin main | cut -c1-12
+            for d in ilmi-*; do [ -e "$d/.git" ] && echo "$d at $(git -C "$d" log -1 --format='%h, committed %cs'), push: $(git -C "$d" push -q --dry-run origin HEAD:main 2>&1 | tail -1 | cut -c1-80 | grep . || echo allowed)"; done
             echo "the steps a full run would take:"
             PIPELINE_DRY=1 bash scripts/run-pipeline-locally.sh --dry-run | grep -E '^ *[0-9]+\. \['
           } > "$LOG" 2>&1
@@ -206,7 +265,9 @@ jobs:
           sshc=$(git config core.sshCommand)
           if git fetch -q origin daily-run-logs 2>/dev/null; then git archive FETCH_HEAD | tar -x -C "$work"; fi
           gzip -c "$LOG" > "$work/$(date -u +%Y-%m-%dT%H%MZ)-$MODE.log.gz"
-          ls -1 "$work" | sort | head -n -7 | while read -r f; do rm -f "$work/$f"; done
+          # held.txt is the code gate hold (scripts/gate-hold.sh), not a log: it never counts toward the newest 7
+          bash scripts/gate-hold.sh record "$work" "$LOG"
+          ls -1 "$work" | grep -v '^held.txt$' | sort | head -n -7 | while read -r f; do rm -f "$work/$f"; done
           git -C "$work" init -q -b daily-run-logs
           git -C "$work" config user.name "ilmi-bot"
           git -C "$work" config user.email "actions@github.com"

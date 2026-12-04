@@ -81,11 +81,13 @@ jobs:
           KEY_parsers: ${{ secrets.ILMI_DEPLOY_KEY_PARSERS }}
           KEY_api: ${{ secrets.ILMI_DEPLOY_KEY_API }}
           KEY_collector: ${{ secrets.ILMI_DEPLOY_KEY_COLLECTOR }}
+          KEY_research: ${{ secrets.ILMI_DEPLOY_KEY_RESEARCH }}
+          KEY_legal: ${{ secrets.ILMI_DEPLOY_KEY_LEGAL }}
           KEY_web: ${{ secrets.ILMI_DEPLOY_KEY_WEB }}
           KEY_founder: ${{ secrets.ILMI_DEPLOY_KEY_FOUNDER }}
         run: |
           umask 077
-          for n in data core parsers api collector web founder; do
+          for n in data core parsers legal api collector research web founder; do
             v="KEY_$n"; [ -n "${!v:-}" ] || { echo "ilmi-$n: no key, not checked out"; continue; }
             k="$RUNNER_TEMP/key-$n"; printf '%s\n' "${!v}" > "$k"
             how="ssh -i $k -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new"

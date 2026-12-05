@@ -172,7 +172,11 @@ jobs:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           [ -n "${TG_OPS_BOT_TOKEN:-}" ] || exit 0
-          printf 'url = "https://api.telegram.org/bot%s/sendMessage"\n' "$TG_OPS_BOT_TOKEN" \
-            | curl -s --max-time 20 -o /dev/null -K - \
+          # Telegram's own answer is printed (its description and the code, never the token): a refused alert was thrown away
+          # here before, and seven of them were 400 with no reason in any log (#1151).
+          out=$(printf 'url = "https://api.telegram.org/bot%s/sendMessage"\n' "$TG_OPS_BOT_TOKEN" \
+            | curl -s --max-time 20 -w '\n%{http_code}' -K - \
                 --data-urlencode "chat_id=${TG_OPS_CHAT_ID}" \
-                --data-urlencode "text=ilmi deploy on merge FAILED: ${RUN_URL}" || true
+                --data-urlencode "text=ilmi deploy on merge FAILED: ${RUN_URL}") || true
+          code=${out##*$'\n'}
+          echo "Telegram answered HTTP ${code:-none} $(sed -n 's/.*"description":"\([^"]*\)".*/\1/p' <<<"$out")"

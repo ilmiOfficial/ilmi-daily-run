@@ -239,6 +239,22 @@ jobs:
           } > "$LOG" 2>&1
           echo "probe written to the private log ($(wc -l < "$LOG" | tr -d ' ') lines)"
 
+      # The posting detail cache (data/detail-cache/postings.json, services/scraper_jobs/posting_detail.py) is git-ignored and this runner's disk
+      # is thrown away, so every cloud run read the detail page of every posting again (#1140). It is kept on the private branch
+      # detail-cache of ilmi as ONE gzip file in ONE commit that is replaced each run (no history grows; nothing is public, and no
+      # Actions cache is used, see the setup-uv step). A run that cannot restore it starts empty, as before.
+      - name: Restore the posting detail cache (private branch detail-cache)
+        if: steps.live.outputs.skip != 'true' && env.MODE != 'probe' && env.MODE != 'backup'
+        continue-on-error: true
+        run: |
+          d="$RUNNER_TEMP/detail-cache"; mkdir -p "$d"
+          echo "ILMI_DETAIL_CACHE=$d/postings.json" >> "$GITHUB_ENV"
+          if git fetch -q origin detail-cache 2>/dev/null && git archive FETCH_HEAD postings.json.gz 2>/dev/null | tar -x -C "$d"; then
+            gunzip -f "$d/postings.json.gz" && echo "detail cache restored: $(wc -c < "$d/postings.json" | tr -d ' ') bytes"
+          else
+            echo "no detail cache on the private branch yet"
+          fi
+
       - name: Run the daily pipeline
         id: pipeline
         if: steps.live.outputs.skip != 'true' && env.MODE != 'probe' && env.MODE != 'backup'
@@ -255,6 +271,26 @@ jobs:
           echo "pipeline exit code: $rc"
           echo "rc=$rc" >> "$GITHUB_OUTPUT"
           exit "$rc"
+
+      - name: Keep the posting detail cache (private branch detail-cache, one commit replaced each run)
+        if: always() && steps.live.outputs.skip != 'true' && env.MODE != 'probe' && env.MODE != 'backup'
+        continue-on-error: true
+        run: |
+          f="${ILMI_DETAIL_CACHE:-}"
+          [ -n "$f" ] && [ -s "$f" ] || { echo "no detail cache to keep"; exit 0; }
+          work="$RUNNER_TEMP/detail-keep"; rm -rf "$work"; mkdir -p "$work"
+          gzip -c "$f" > "$work/postings.json.gz"
+          size=$(wc -c < "$work/postings.json.gz" | tr -d ' ')
+          # GitHub refuses a file over 100 MB; past 90 MB the cache is left as it was rather than failing the run
+          [ "$size" -lt 90000000 ] || { echo "detail cache too big to keep ($size bytes gzipped)"; exit 0; }
+          git -C "$work" init -q -b detail-cache
+          git -C "$work" config user.name "ilmi-bot"
+          git -C "$work" config user.email "actions@github.com"
+          git -C "$work" config core.sshCommand "$(git config core.sshCommand)"
+          git -C "$work" add postings.json.gz
+          git -C "$work" commit -qm "posting detail cache (run $GITHUB_RUN_ID)"
+          git -C "$work" push -q -f git@github.com:ilmiOfficial/ilmi.git detail-cache
+          echo "detail cache kept: $size bytes gzipped"
 
       - name: Keep the full log in the private repository (branch daily-run-logs, newest 7)
         if: always() && steps.live.outputs.skip != 'true'
@@ -300,10 +336,14 @@ jobs:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           [ -n "${TG_OPS_BOT_TOKEN:-}" ] || { echo "no Telegram secrets, nothing sent"; exit 0; }
-          printf 'url = "https://api.telegram.org/bot%s/sendMessage"\n' "$TG_OPS_BOT_TOKEN" \
-            | curl -s --max-time 20 -o /dev/null -K - \
+          # Telegram's own answer is printed (its description and the code, never the token): a refused alert was thrown away
+          # here before, and seven of them were 400 with no reason in any log (#1151).
+          out=$(printf 'url = "https://api.telegram.org/bot%s/sendMessage"\n' "$TG_OPS_BOT_TOKEN" \
+            | curl -s --max-time 20 -w '\n%{http_code}' -K - \
                 --data-urlencode "chat_id=${TG_OPS_CHAT_ID}" \
-                --data-urlencode "text=ilmi cloud daily run FAILED: ${RUN_URL}" || true
+                --data-urlencode "text=ilmi cloud daily run FAILED: ${RUN_URL}") || true
+          code=${out##*$'\n'}
+          echo "Telegram answered HTTP ${code:-none} $(sed -n 's/.*"description":"\([^"]*\)".*/\1/p' <<<"$out")"
 
       # GitHub switches scheduled workflows off in a public repository after 60 days without activity. A push on every run,
       # skipped runs included, is the activity. Whether GitHub counts a push made with the workflow token is not proven yet.
